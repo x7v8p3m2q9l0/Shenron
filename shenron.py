@@ -1,5 +1,16 @@
 #!/bin/python3
 
+# Activate the repository-local, offline dependencies before importing utils
+# (which imports Black) or pystyle.  This also works with Python's -I mode.
+import os as _shenron_os
+import sys as _shenron_sys
+
+_shenron_root = _shenron_os.path.dirname(_shenron_os.path.abspath(__file__))
+_shenron_sys.path.insert(0, _shenron_root)
+from vendor.bootstrap import activate as _activate_shenron_bundle
+
+_activate_shenron_bundle(_shenron_root)
+
 __INFO__ = {
     "Obfuscator": "Shenron",
     "Obfuscator Owner": ["Nguyễn Xuân Trịnh"],
@@ -45,12 +56,7 @@ sys.setrecursionlimit(99999999)
 
 ver = str(sys.version_info.major) + "." + str(sys.version_info.minor)
 
-try:
-    from pystyle import *
-except ModuleNotFoundError:
-    print(">> Installing Module")
-    __import__("os").system(f"pip{ver} install pystyle")
-    from pystyle import *
+from pystyle import *
 
 System.Clear()
 
