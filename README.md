@@ -6,7 +6,7 @@
 
 **A powerful Dragon Ball-themed Python code obfuscator**
 
-[![Python](https://img.shields.io/badge/Python-3.6%2B-blue.svg)](https://python.org)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://python.org)
 [![License](https://img.shields.io/badge/License-Eclipse%20Public-green.svg)](LICENSE)
 [![Telegram](https://img.shields.io/badge/Telegram-@CalceIsMe-blue.svg)](https://t.me/CalceIsMe)
 
@@ -23,20 +23,27 @@
 - **🗑️ Junk Code Injection**: Adds meaningless code to confuse reverse engineers
 - **✨ F-String Conversion**: Automatically converts f-strings to join operations
 - **🎨 Beautiful CLI**: Colorful command-line interface with Dragon Ball theme
-- **💻 VM**: A VM that do stuffs (idk how to describe XDDDD)
+- **💻 VM**: A custom ISA bytecode VM with standalone generated artifacts
+
 ## 🚀 Installation
 
 ### Prerequisites
-- Python 3.6 or higher
-- `pystyle` module (auto-installed if missing)
+- CPython 3.11, 3.13, 3.14, or 3.15 for the validated CLI and VM round trips.
+- The standard-library `bz2`, `zlib`, and `lzma` modules for compression.
+- The repository's offline `vendor/` dependency bundle; no network installation is required.
+
+A compressed CLI artifact is tied to the minor Python version that generated
+it; use the same version to run that artifact.
 
 ### Quick Install
 ```bash
 git clone https://github.com/nguyenxuantrinhnotpd/Shenron.git
 cd Shenron
-pip install -r requirements.txt
 python shenron.py
 ```
+
+To install the pinned dependencies into a separate target instead of using the
+extracted bundle, run the offline command in [`vendor/README.md`](vendor/README.md).
 
 ## 📖 Usage
 
@@ -52,7 +59,7 @@ TIP: Make sure the script is in your folder or drag the file and drop it in your
 
 3. **Choose obfuscation options**:
    - Hide builtins (Y/n): Recommended for better protection
-   - Use VM (Y/n): For irreversible code
+   - Use VM (Y/n): Execute the program through the custom VM
    - Add junk code (Y/n): Recommended for advanced obfuscation
 
 4. **Get your obfuscated file**:
@@ -60,6 +67,16 @@ TIP: Make sure the script is in your folder or drag the file and drop it in your
    >> Saved in obf-your_script.py
    >> Done in 2.345s
    ```
+
+## Compatibility and validation
+
+- The VM test matrix covers CPython 3.11, 3.13, 3.14, and 3.15.
+- Tests cover PEP 695 type parameters and aliases (including lazy values and
+  PEP 696 defaults) on 3.13+, and template strings on 3.14+.
+- Standalone VM artifacts can be run with Python's `-I` option and do not import
+  the Shenron package at run time.
+- The CLI's compression stages require the standard-library compression modules
+  listed above; the validated compressed CLI round trip passes on all four versions.
 
 ## 🎯 How It Works
 
@@ -85,7 +102,9 @@ Built-in checks prevent:
 - Hook detection on critical functions
 - Runtime manipulation attempts
 ### 4. **VM Protection**
-It will make your code irreversible
+It executes the program through the custom bytecode VM; the generated VM source
+is standalone and does not require the Shenron package.
+
 ## 🛠️ Advanced Features
 
 ### Class Structure
