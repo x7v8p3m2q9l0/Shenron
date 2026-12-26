@@ -6,7 +6,9 @@ output of ``vm.vm.main`` must not need the Shenron package at run time.
 
 import builtins
 import collections.abc
+import marshal
 import operator
+import struct
 import sys
 import types
 
@@ -38,6 +40,27 @@ class _Positions:
 
     def __init__(self, lineno):
         self.lineno = lineno
+
+
+def _c_get(mapping, key):
+    """Mapping lookup through PyObject_GetItem, with a Python fallback."""
+    try:
+        return c_get(mapping, key)
+    except NameError:
+        return mapping[key]
+
+
+def _c_builtin(name):
+    """Resolve a builtin without a Python-level builtins attribute lookup."""
+    return _c_get(builtins.__dict__, name)
+
+
+def _c_call(function, args, kwargs):
+    """Invoke a callable through PyObject_Call, with a Python fallback."""
+    try:
+        return c_call(function, args, kwargs)
+    except NameError:
+        return function(*args, **kwargs or {})
 
 
 class ISAInstruction:
@@ -84,11 +107,23 @@ class ISA:
 
 
 class CodeRef:
-    """Code metadata plus an optional per-build instruction stream."""
+    """Code metadata plus an optional per-build instruction stream.
 
-    def __init__(self, code, instructions=None, exception_table=None, path=(), end_offset=None):
+    When ``pages`` is supplied the instruction stream is encrypted and
+    decrypted lazily, one page at a time; otherwise ``instructions`` is the
+    plaintext build bundle.
+    """
+
+    def __init__(self, code, instructions=None, exception_table=None, path=(), end_offset=None, pages=None):
         self.code = code
         self.path = tuple(path)
+        self.pages = pages
+        if pages is not None:
+            self.instructions = LazyInstructions(pages)
+            self.exception_table = pages.exception_table
+            self.end_offset = pages.end_offset
+            self.custom = True
+            return
         self.end_offset = end_offset
         if instructions is None:
             raise TypeError("a custom ISA instruction stream is required")
@@ -106,26 +141,224 @@ class CodeRef:
         return getattr(self.code, name)
 
 
-def make_code_refs(root_code, bundle):
-    """Rebuild code references and their custom streams from a build bundle."""
-    entries = {}
-    for entry in bundle:
-        if len(entry) == 3:
-            path, instructions, exceptions = entry
-            end_offset = None
-        else:
-            path, instructions, exceptions, end_offset = entry
-        entries[tuple(path)] = (instructions, exceptions, end_offset)
+def _wipe_buffer(buffer):
+    for index in range(len(buffer)):
+        buffer[index] = 0
+
+
+class EncryptedPageSet:
+    """Encrypted instruction pages for one code object.
+
+    Pages are decrypted on first touch and held in a small LRU cache.  The
+    decrypted byte buffers are wiped immediately after parsing; evicted pages
+    are dropped so their plaintext instruction objects are not retained
+    indefinitely.  ``meta`` is decrypted once at construction because the
+    exception table and page boundaries are needed to resolve jumps.
+    """
+
+    def __init__(self, crypt, key1, key2, nonce, meta_blob, page_blobs, cache_pages=4):
+        self._crypt = crypt
+        self._key1 = bytearray(key1)
+        self._key2 = bytearray(key2)
+        self._nonce = bytearray(nonce)
+        self._meta_blob = bytearray(meta_blob)
+        self._page_blobs = [bytearray(blob) for blob in page_blobs]
+        self._cache = collections.OrderedDict()
+        self._cache_pages = max(1, int(cache_pages))
+        self._offsets = {}
+        (
+            self.exception_table,
+            self.end_offset,
+            self.page_starts,
+            self.page_ends,
+            self.page_sizes,
+        ) = self._decrypt_meta()
+        self.page_starts = list(self.page_starts)
+        self.page_ends = list(self.page_ends)
+        self.page_sizes = list(self.page_sizes)
+        self.total = sum(self.page_sizes)
+        self._cumulative = []
+        running = 0
+        for size in self.page_sizes:
+            self._cumulative.append(running)
+            running += size
+
+    def _nonce_for(self, index):
+        return self._nonce[:8] + int(index).to_bytes(4, "little")
+
+    def _decrypt_meta(self):
+        buffer = bytearray(self._meta_blob)
+        self._crypt(buffer, self._key1, self._key2, self._nonce_for(0xFFFFFFFF), True)
+        try:
+            value = marshal.loads(bytes(buffer))
+        finally:
+            _wipe_buffer(buffer)
+        exceptions = [ExceptionEntry(*item) for item in value[0]]
+        return exceptions, value[1], value[2], value[3], value[4]
+
+    def _decrypt_page(self, index):
+        buffer = bytearray(self._page_blobs[index])
+        self._crypt(buffer, self._key1, self._key2, self._nonce_for(index), True)
+        try:
+            items = marshal.loads(bytes(buffer))
+        finally:
+            _wipe_buffer(buffer)
+        page = [ISAInstruction(*item) for item in items]
+        base = self._cumulative[index]
+        for offset, instruction in enumerate(page):
+            self._offsets[instruction.offset] = base + offset
+        return page
+
+    def _ensure_page(self, index):
+        page = self._cache.get(index)
+        if page is not None:
+            self._cache.move_to_end(index)
+            return page
+        page = self._decrypt_page(index)
+        self._cache[index] = page
+        while len(self._cache) > self._cache_pages:
+            self._cache.popitem(last=False)
+        return page
+
+    def page_index_for_position(self, position):
+        lo, hi = 0, len(self._cumulative) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self._cumulative[mid] <= position:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def instruction_at(self, position):
+        index = self.page_index_for_position(position)
+        return self._ensure_page(index)[position - self._cumulative[index]]
+
+    def page_index_for_offset(self, target):
+        lo, hi = 0, len(self.page_starts) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.page_starts[mid] <= target:
+                lo = mid
+            else:
+                hi = mid - 1
+        if self.page_starts[lo] <= target <= self.page_ends[lo]:
+            return lo
+        return None
+
+    def pc_for_offset(self, target, default=None):
+        if target == self.end_offset:
+            return self.total
+        if target in self._offsets:
+            return self._offsets[target]
+        index = self.page_index_for_offset(target)
+        if index is not None:
+            self._ensure_page(index)
+            if target in self._offsets:
+                return self._offsets[target]
+        for index in range(len(self._page_blobs)):
+            self._ensure_page(index)
+            if target in self._offsets:
+                return self._offsets[target]
+        return default
+
+    def contains_offset(self, target):
+        return self.pc_for_offset(target, None) is not None
+
+    def wipe(self):
+        """Drop cached plaintext and zero keys and ciphertext buffers."""
+        self._cache.clear()
+        self._offsets.clear()
+        buffers = [self._key1, self._key2, self._nonce, self._meta_blob]
+        buffers.extend(self._page_blobs)
+        for buffer in buffers:
+            _wipe_buffer(buffer)
+
+
+class LazyInstructions:
+    """List-like view over lazily decrypted instruction pages."""
+
+    __slots__ = ("_pages",)
+
+    def __init__(self, pages):
+        self._pages = pages
+
+    def __len__(self):
+        return self._pages.total
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += self._pages.total
+        if index < 0 or index >= self._pages.total:
+            raise IndexError("instruction index out of range")
+        return self._pages.instruction_at(index)
+
+    def __iter__(self):
+        for index in range(self._pages.total):
+            yield self._pages.instruction_at(index)
+
+    def __bool__(self):
+        return self._pages.total > 0
+
+
+class LazyOffsetMap:
+    """Offset-to-program-counter mapping that decrypts pages on demand."""
+
+    __slots__ = ("_pages",)
+
+    def __init__(self, pages):
+        self._pages = pages
+
+    def __contains__(self, target):
+        return self._pages.contains_offset(target)
+
+    def __getitem__(self, target):
+        value = self._pages.pc_for_offset(target, None)
+        if value is None:
+            raise KeyError(target)
+        return value
+
+    def get(self, target, default=None):
+        return self._pages.pc_for_offset(target, default)
+
+
+def make_code_refs(root_code, bundle, crypt=None, key1=None, key2=None, nonce=None, cache_pages=4):
+    """Rebuild code references from a plaintext or encrypted build bundle."""
+    if crypt is None:
+        entries = {}
+        for entry in bundle:
+            if len(entry) == 3:
+                path, instructions, exceptions = entry
+                end_offset = None
+            else:
+                path, instructions, exceptions, end_offset = entry
+            entries[tuple(path)] = (instructions, exceptions, end_offset)
+        refs = {}
+
+        def visit(code, path):
+            instructions, exceptions, end_offset = entries[path]
+            refs[path] = CodeRef(code, instructions, exceptions, path, end_offset)
+            for index, value in enumerate(code.co_consts):
+                if isinstance(value, types.CodeType):
+                    visit(value, path + (index,))
+
+        visit(root_code, ())
+        return refs
+
+    page_sets = {}
+    for path, (meta_blob, page_blobs) in bundle.items():
+        page_sets[tuple(path)] = EncryptedPageSet(
+            crypt, key1, key2, nonce, meta_blob, page_blobs, cache_pages
+        )
     refs = {}
 
-    def visit(code, path):
-        instructions, exceptions, end_offset = entries[path]
-        refs[path] = CodeRef(code, instructions, exceptions, path, end_offset)
+    def visit_encrypted(code, path):
+        refs[path] = CodeRef(code, pages=page_sets[path])
         for index, value in enumerate(code.co_consts):
             if isinstance(value, types.CodeType):
-                visit(value, path + (index,))
+                visit_encrypted(value, path + (index,))
 
-    visit(root_code, ())
+    visit_encrypted(root_code, ())
     return refs
 
 
@@ -304,11 +537,14 @@ class _Frame:
         self.cells = {}
         self.instructions = self.ref.instructions
         self.exception_table = self.ref.exception_table
-        self.offset_to_pc = {
-            instruction.offset: index
-            for index, instruction in enumerate(self.instructions)
-        }
-        self.offset_to_pc[self.ref.end_offset] = len(self.instructions)
+        if self.ref.pages is not None:
+            self.offset_to_pc = LazyOffsetMap(self.ref.pages)
+        else:
+            self.offset_to_pc = {
+                instruction.offset: index
+                for index, instruction in enumerate(self.instructions)
+            }
+            self.offset_to_pc[self.ref.end_offset] = len(self.instructions)
 
         if function is not None:
             for name in self.varnames:
@@ -439,8 +675,10 @@ class _Frame:
     def lookup_global(self, name):
         if name in self.globals:
             return self.globals[name]
-        if name in builtins.__dict__:
-            return getattr(builtins, name)
+        try:
+            return _c_builtin(name)
+        except KeyError:
+            pass
         raise NameError("name %r is not defined" % name)
 
     def store_name(self, name, value):
@@ -934,6 +1172,14 @@ class VM:
     def run_class(self, code, globals_, namespace, closure=None):
         return self.run(code, globals_, namespace, closure=closure)
 
+    def close(self):
+        """Wipe decrypted pages and key material for every code object."""
+        for ref in self.code_refs.values():
+            pages = getattr(ref, "pages", None)
+            if pages is not None:
+                pages.wipe()
+        self.code_refs = {}
+
     def _execute(self, frame):
         while frame.pc < len(frame.instructions):
             instruction = frame.instructions[frame.pc]
@@ -1019,7 +1265,10 @@ class VM:
             function = _vm_getattr
         elif function is builtins.hasattr:
             function = _vm_hasattr
-        result = function(*args, **kwargs)
+        if isinstance(function, types.BuiltinFunctionType):
+            result = _c_call(function, args, kwargs)
+        else:
+            result = function(*args, **kwargs)
         frame.push(result)
 
     def _call(self, frame, instruction):
@@ -1087,7 +1336,10 @@ class VM:
             function = _vm_getattr
         elif function is builtins.hasattr:
             function = _vm_hasattr
-        result = function(*args, **kwargs)
+        if isinstance(function, types.BuiltinFunctionType):
+            result = _c_call(function, args, kwargs)
+        else:
+            result = function(*args, **kwargs)
         frame.push(result)
 
     @staticmethod

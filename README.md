@@ -24,6 +24,11 @@
 - **✨ F-String Conversion**: Automatically converts f-strings to join operations
 - **🎨 Beautiful CLI**: Colorful command-line interface with Dragon Ball theme
 - **💻 VM**: A custom ISA bytecode VM with standalone generated artifacts
+- **⚡ Native Shim**: Compiled C library for two-layer ChaCha20 page crypto and guarded memory, with a pure-Python fallback
+- **📄 Paged VM Decryption**: ISA pages are encrypted and decrypted lazily, then wiped from memory
+- **🔽 C-API Builtins**: Builtin resolution and invocation lowered to `ctypes.pythonapi` (`PyObject_Call`)
+- **🎭 Builtin Shadowing**: Builtins the payload never uses are overwritten with decoys inside the decrypt path
+- **🛡️ Guarded Memory**: `mmap`/`VirtualAlloc` pages with `mprotect`/`VirtualProtect` and secure zeroing
 
 ## 🚀 Installation
 
@@ -124,6 +129,55 @@ if str(print) != '<built-in function print>':
     print('Hook hả con trai')
     sys.exit()
 ```
+
+## 🔬 Native Shim, Paged Decryption and Memory Protection
+
+### Compiled shim (with fallback)
+`utils/shenron_native.c` is compiled at obfuscation time into a small shared
+library (`.so`/`.dll`/`.dylib`) and embedded as bytes in the generated artifact.
+At run time it is materialized through `memfd_create` (or a temporary file) and
+loaded with `ctypes`. The library is self-contained C: it performs two-layer
+ChaCha20 encryption and guarded-memory operations, and it never touches Python
+objects. If no compiler is available, or the library cannot be loaded, the
+artifact uses the byte-for-byte equivalent pure-Python implementation in
+`utils/native_runtime.py`.
+
+### Two-layer page encryption
+The VM instruction bundle is split into pages (default 256 instructions). Each
+page is serialized with `marshal` and encrypted twice with independent
+ChaCha20 keys; the page boundaries, exception table and end offset travel in an
+encrypted metadata blob. Keys are stored as interleaved masked fragments so the
+plaintext key never appears in the file.
+
+### Lazy decryption and wiping
+`CodeRef` exposes a lazy instruction sequence. A page is decrypted on first
+touch, parsed, and its plaintext byte buffer is wiped immediately. Parsed pages
+are held in a small LRU cache; at interpreter exit `atexit` invokes
+`VM.close()`, which zeroes keys and ciphertext buffers. Plaintext instruction
+objects that are currently cached cannot be forcibly zeroed by Python, so the
+cache is deliberately small.
+
+### Builtins lowered to C
+Builtin names are resolved with `PyEval_GetBuiltins`/`PyObject_GetItem` and
+invoked with `PyObject_Call` through `ctypes.pythonapi`. The generated bootstrap
+resolves modules, attributes and decompression calls the same way, so the
+decrypt path performs no Python-level `builtins` attribute lookups. Every
+helper falls back to ordinary Python when the C API is unavailable.
+
+### Builtin shadowing
+Before decryption, the bootstrap overwrites a few builtins that neither the
+bootstrap nor the payload references with decoy values, calls them through
+variables in dead branches, and restores the real builtins before handing
+control to the payload.
+
+### Guarded memory
+The native shim exposes page allocation with switchable protection
+(`PROT_READ`/`PROT_WRITE`/`PROT_NONE` on POSIX, `PAGE_READONLY`/
+`PAGE_READWRITE`/`PAGE_NOACCESS` on Windows) and a volatile secure-zero
+routine. The pure-Python fallback uses `bytearray` plus `ctypes.memset`.
+
+> **Note**: obfuscation and VM protection raise the cost of analysis; they do
+> not make reversal impossible. Treat this as a deterrent, not a guarantee.
 
 ## 📊 Obfuscation Process
 

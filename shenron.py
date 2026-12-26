@@ -46,8 +46,10 @@ BANNER = """⠀⠀⠀⠀⢨⠊⠀⢀⢀⠀⠀⠀⠈⠺⡵⡱⠀⠀⠀⢠⠃⠀�
 ⣿⡷⠖⠉⠀⠀⡠⠔⣪⣿⠟⣫⠀⠀⠀⢸⠀⠀⢩⢆⠀⠀⠈⠑⢳⠤⠄⠠⠭⠤⠐⠂⢉⣾⢮⠃⢠⠃⢰⡹⠀⢰⠀⠀⠀⠀⠀⢸⡉⣳
 ⠉⠀⢀⡠⠒⠉⣠⠾⠋⢁⠔⠹⠀⠀⠀⡈⡇⠀⠀⢫⣆⠀⠀⠀⠘⣆⠀⠀⠀⠀⠀⠀⣘⢾⠃⢀⠏⣠⡳⠁⠀⣾⠀⠀⠀⠀⠀⠀⠈⠉"""
 
-import ast, marshal, base64, bz2, zlib, lzma, time, sys
+import ast, marshal, base64, bz2, zlib, lzma, time, sys, random, re
 from ast import *
+import utils.native_runtime as native_runtime
+import utils.native_shim as native_shim
 from utils.minifier import minify_source
 from utils.constant_renamer import var_con_cak
 from vm.vm import main, remove_comments
@@ -249,79 +251,188 @@ c = var_con_cak()
 arg_ = var_con_cak()
 s = var_con_cak()
 
-SANH = f"""
-#!/bin/python{ver}
+CAPSULE = '🐉🐲⭐✦✧✨💫🌠⚡🔥💥☄️🌪❄️🌀🥋🥊⚔️👊🙌👐🟠🔴🟡🟢🔵🟣⚫⚪👽🤖👺🐢🐒🦍👑💎🔮🍑🍗🍚🍶🏯⛩⛰🛡👑🧙\u200d♂️🤜🤛😡😤🥵🤯🌌🌍🌑☀️🌠'
+
+_SHADOWABLE_BUILTINS = [
+    "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes",
+    "callable", "chr", "classmethod", "complex", "delattr", "dict", "dir",
+    "divmod", "enumerate", "filter", "float", "format", "frozenset",
+    "getattr", "globals", "hasattr", "hash", "hex", "id", "input", "int",
+    "isinstance", "issubclass", "iter", "len", "list", "locals", "map",
+    "max", "memoryview", "min", "next", "object", "oct", "open", "ord",
+    "pow", "property", "range", "repr", "reversed", "round", "set",
+    "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
+    "tuple", "type", "vars", "zip",
+]
+
+
+def _used_builtins(tree):
+    used = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in _SHADOWABLE_BUILTINS:
+                used.add(node.id)
+    return used
+
+
+def _shadow_snippet(used, source, rng, count=4):
+    """Decoy assignments for builtins the bootstrap and payload never use."""
+    candidates = [
+        name
+        for name in _SHADOWABLE_BUILTINS
+        if name not in used and not re.search(r"\b%s\b" % re.escape(name), source)
+    ]
+    chosen = rng.sample(candidates, min(count, len(candidates)))
+    lines = []
+    for name in chosen:
+        decoy = var_con_cak()
+        via = var_con_cak()
+        lines.append("        %s = (1, 2, 3)" % decoy)
+        lines.append("        globals()[%r] = %s" % (name, decoy))
+        lines.append("        %s = globals()[%r]" % (via, name))
+        lines.append("        if False:")
+        lines.append("            %s(1)" % via)
+        lines.append("        globals()[%r] = c_builtin(%r)" % (name, name))
+    return "\n".join(lines)
+
+
+def _scan_body(used, source, rng, arg_name):
+    shadow = _shadow_snippet(used, source, rng)
+    steps = [
+        "        data = _c_getattr(self, %r)" % arg_name,
+        "        data = _c_decompress(self.dragonball1, %s, data)" % enc("a85decode"),
+        "        _plain = _c_bytearray(data)",
+        "        _SHIM.crypt(_plain, _K1, _K2, _NONCE, True)",
+        "        data = _c_bytes(_plain)",
+        "        _SHIM.secure_zero(_plain)",
+        "        data = _c_decompress(self.dragonball2, %s, data)" % enc("decompress"),
+        "        data = _c_decompress(self.dragonball3, %s, data)" % enc("decompress"),
+        "        data = _c_decompress(self.dragonball4, %s, data)" % enc("decompress"),
+        "        return data",
+    ]
+    position = rng.randint(2, len(steps) - 2)
+    steps.insert(position, shadow)
+    return "\n".join(steps)
+
+
+SANH_TEMPLATE = r"""#!/bin/python@@VER@@
 # -*- coding: utf-8 -*-
 
 INFOTAGGE=123
 
+@@NATIVE@@
+
+_SHIM = Shim(@@LIBRARY@@)
+_K1, _K2, _NONCE = unpack_key_material(@@KEYS@@)
+_K1 = bytearray(_K1)
+_K2 = bytearray(_K2)
+_NONCE = bytearray(_NONCE)
+
+
+def _cb(name):
+    function = c_builtin(name)
+
+    def wrapper(*args, **kwargs):
+        return c_call(function, args, kwargs)
+
+    return wrapper
+
+
+_c_import = _cb('__import__')
+_c_str = _cb('str')
+_c_print = _cb('print')
+_c_getattr = _cb('getattr')
+_c_int = _cb('int')
+_c_dict = _cb('dict')
+_c_zip = _cb('zip')
+_c_bytes = _cb('bytes')
+_c_bytearray = _cb('bytearray')
+_c_eval = _cb('eval')
+_c_exec = _cb('exec')
+
+
+def _c_decompress(module_name, method_name, data):
+    module = _c_import(module_name)
+    function = _c_getattr(module, method_name)
+    return c_call(function, (data,), {})
+
+
 class CapsuleCorp(object):
 
     def __init__(self):
-        if str(__import__("sys").version_info.major)+"."+str(__import__("sys").version_info.minor) != "{ver}":
-            print(f'>> Your Python Version Is {{str(__import__("sys").version_info.major)+"."+str(__import__("sys").version_info.minor)}}.\\n>> Please Install Python {ver} To Run This File!')
-            __import__('sys').exit()
+        sys_module = _c_import('sys')
+        version = _c_getattr(sys_module, 'version_info')
+        major = _c_str(version.major)
+        minor = _c_str(version.minor)
+        if major + "." + minor != "@@VER@@":
+            _c_print('>> Your Python Version Is ' + major + '.' + minor + '.\n>> Please Install Python @@VER@@ To Run This File!')
+            c_call(_c_getattr(sys_module, 'exit'), (), {})
 
-    def __call__(self, *{args}, **{kwds}):
-        global yamcha, bulma, capsule, radar, shenron, frieza, goku, vegeta, gohan, trunks, capsule, kamehameha, capsule_add
-        globals()['frieza'] = eval('lave'[::-1])
-        globals()['goku'] = frieza('rts'[::-1])
-        globals()['vegeta'] = frieza('setyb'[::-1])
-        globals()['gohan'] = frieza(('tcid')[::-1])
+    def __call__(self, *@@ARGS@@, **@@KWDS@@):
+        global yamcha, bulma, capsule, radar, shenron, frieza, goku, vegeta, gohan, trunks, kamehameha, capsule_add
+        globals()['frieza'] = c_builtin('eval')
+        globals()['goku'] = c_builtin('str')
+        globals()['vegeta'] = c_builtin('bytes')
+        globals()['gohan'] = c_builtin('dict')
         globals()['bulma'] = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-        globals()['capsule'] = "🐉🐲⭐✦✧✨💫🌠⚡🔥💥☄️🌪❄️🌀🥋🥊⚔️👊🙌👐🟠🔴🟡🟢🔵🟣⚫⚪👽🤖👺🐢🐒🦍👑💎🔮🍑🍗🍚🍶🏯⛩⛰🛡👑🧙‍♂️🤜🤛😡😤🥵🤯🌌🌍🌑☀️🌠"
-        globals()['trunks'] = frieza('piz'[::-1])
-        globals()['radar'] = gohan(trunks(bulma, capsule))
-        {d} = {{{v}: {k} for {k}, {v} in radar.items()}}
-        globals()['shenron'] = lambda {s}: getattr(vegeta, "fromhex")(goku().join(({d}.get({c}, {c}) for {c} in {s}))).decode()
-        globals()['capsule_add'] = frieza({enc('__tropmi__')}[::-1])
-        globals()['kamehameha'] = frieza({enc('cexe')}[::-1])
-        globals()['yamcha'] = frieza({enc('tni')}[::-1])
-        
+        globals()['capsule'] = "@@CAPSULE@@"
+        globals()['trunks'] = c_builtin('zip')
+        globals()['radar'] = c_call(gohan, (c_call(trunks, (bulma, capsule), {}),), {})
+        @@D@@ = {@@V@@: @@K@@ for @@K@@, @@V@@ in radar.items()}
+
+        def _shenron_decode(@@S@@):
+            alphabet = c_call(goku, (), {})
+            joined = c_call(_c_getattr(alphabet, "join"), ((@@D@@.get(@@C@@, @@C@@) for @@C@@ in @@S@@),), {})
+            raw = c_call(_c_getattr(vegeta, "fromhex"), (joined,), {})
+            return c_call(_c_getattr(raw, "decode"), (), {})
+
+        globals()['shenron'] = _shenron_decode
+        globals()['capsule_add'] = c_builtin('__import__')
+        globals()['kamehameha'] = c_builtin('exec')
+        globals()['yamcha'] = c_builtin('int')
+
+
 CapsuleCorp()()
+
 
 class DragonRadar(object):
 
-    def __init__(self, *{args}):
-        setattr(self, "dragonball1", {enc('base64')})
-        setattr(self, "dragonball2", {enc('bz2')})
-        setattr(self, "dragonball3", {enc('zlib')})
-        setattr(self, "dragonball4", {enc('lzma')})
-        setattr(self, "{arg_}", {args}[0])
+    def __init__(self, *@@ARGS@@):
+        setattr(self, "dragonball1", @@ENC_B64@@)
+        setattr(self, "dragonball2", @@ENC_BZ2@@)
+        setattr(self, "dragonball3", @@ENC_ZLIB@@)
+        setattr(self, "dragonball4", @@ENC_LZMA@@)
+        setattr(self, "@@ARG_@@", @@ARGS@@[0])
 
     def scan(self):
-        return getattr(capsule_add(getattr(self, "dragonball4")), {enc("decompress")})(
-            getattr(capsule_add(getattr(self, "dragonball3")), {enc("decompress")})(
-                getattr(capsule_add(getattr(self, "dragonball2")), {enc("decompress")})(
-                    getattr(capsule_add(getattr(self, "dragonball1")), {enc("a85decode")})(getattr(self, "{arg_}"))
-                )
-            )
-        )
+@@SCAN_BODY@@
 
 
 class ShenronSummoner(object):
 
     def __init__(self):
-        setattr(self, "dragonball5", {enc('marshal')})
+        setattr(self, "dragonball5", @@ENC_MARSHAL@@)
         setattr(self, "dragonball6", radar)
         setattr(self, "dragonball7", kamehameha)
 
-    def wish(self, {arg_}):
-        getattr(self, "dragonball7")(
-            getattr(capsule_add(getattr(self, "dragonball5")), {enc("loads")})({arg_}),
-            globals()
-        )
+    def wish(self, @@ARG_@@):
+        module = _c_import(self.dragonball5)
+        loads = _c_getattr(module, @@ENC_LOADS@@)
+        code_object = c_call(loads, (@@ARG_@@,), {})
+        c_call(self.dragonball7, (code_object, globals()), {})
 
-    def __call__(self, *{args}, **{kwds}):
-        Shenron = DragonRadar({args}[0]).scan()
+    def __call__(self, *@@ARGS@@, **@@KWDS@@):
+        Shenron = DragonRadar(@@ARGS@@[0]).scan()
         self.wish(Shenron)
+
 
 try:
     ShenronSummoner()(BYTECODE)
 except Exception as e:
-    print(e)
+    _c_print(e)
 except KeyboardInterrupt:
-    exit('Exiting...')"""
+    c_call(c_builtin('exit'), ('Exiting...',), {})"""
+
 
 
 def _args(name):
@@ -720,6 +831,7 @@ while True:
         with open(file_name, "r", encoding="utf-8") as f:
             # z=anti + f.read()
             code = ast.parse(remove_comments(f.read()))
+            user_builtins = _used_builtins(code)
         break
     except FileNotFoundError:
         print(Colorate.Horizontal(Colors.red_to_white, "File Not Found.\n"))
@@ -830,7 +942,7 @@ code = (
     + """
 if __INFO__ != {
     'Obfuscator': 'Shenron',
-    'Obfuscator Owner': ['Nguyễn Xuân Trịnh'],
+    'Obfuscator Owner': ['Nguy\u1ec5n Xu\u00e2n Tr\u1ecbnh'],
     'VM': 'S_VM',
     'Theme': 'Dragon Ball',
     'Contact': 'https://t.me/CalceIsMe',
@@ -843,24 +955,67 @@ if __INFO__ != {
 code = marshal.dumps(compile(code, "<Shenron>", "exec"))
 
 print(Colorate.Diagonal(Colors.DynamicMIX((Col.red, cyyy)), "[...] Compressing..."))
-code = base64.a85encode(bz2.compress(zlib.compress(lzma.compress(code))))
-# code = minify_source(code.decode(),skip_format=True)
+_CLI_LIBRARY = native_shim.compile_native_library()
+_rng = random.Random()
+_CLI_KEY1, _CLI_KEY2, _CLI_NONCE = native_shim.generate_key_material(_rng)
+_CLI_KEY_MATERIAL = native_shim.pack_key_material(_CLI_KEY1, _CLI_KEY2, _CLI_NONCE, _rng)
+_CLI_SHIM = native_runtime.Shim(_CLI_LIBRARY)
+payload = bz2.compress(zlib.compress(lzma.compress(code)))
+encrypted_payload = _CLI_SHIM.crypt_copy(payload, _CLI_KEY1, _CLI_KEY2, _CLI_NONCE, False)
+code = base64.a85encode(encrypted_payload)
 
-open("obf-" + file_name, "wb").write(
-    minify_source(SANH.replace("BYTECODE", str(code)))
-    .replace(
-        "INFOTAGGE = 123",
-        """
+sanh_base = (
+    SANH_TEMPLATE
+    .replace("@@VER@@", ver)
+    .replace("@@NATIVE@@", native_shim.runtime_source())
+    .replace("@@LIBRARY@@", repr(_CLI_LIBRARY))
+    .replace("@@KEYS@@", repr(_CLI_KEY_MATERIAL))
+    .replace("@@ARGS@@", args)
+    .replace("@@KWDS@@", kwds)
+    .replace("@@D@@", d)
+    .replace("@@V@@", v)
+    .replace("@@K@@", k)
+    .replace("@@C@@", c)
+    .replace("@@S@@", s)
+    .replace("@@ARG_@@", arg_)
+    .replace("@@CAPSULE@@", CAPSULE)
+    .replace("@@ENC_B64@@", enc("base64"))
+    .replace("@@ENC_BZ2@@", enc("bz2"))
+    .replace("@@ENC_ZLIB@@", enc("zlib"))
+    .replace("@@ENC_LZMA@@", enc("lzma"))
+    .replace("@@ENC_MARSHAL@@", enc("marshal"))
+    .replace("@@ENC_LOADS@@", enc("loads"))
+)
+sanh = sanh_base.replace("@@SCAN_BODY@@", _scan_body(user_builtins, sanh_base, _rng, arg_)).replace(
+    "BYTECODE", repr(code)
+)
+
+output_dir = _shenron_os.path.dirname(_shenron_os.path.abspath(file_name))
+output_path = _shenron_os.path.join(
+    output_dir, "obf-" + _shenron_os.path.basename(file_name)
+)
+_shenron_os.makedirs(output_dir, exist_ok=True)
+with open(output_path, "wb") as handle:
+    handle.write(
+        minify_source(sanh)
+        .replace(
+            "INFOTAGGE = 123",
+            """
 __INFO__ = {
     'Obfuscator': 'Shenron',
-    'Obfuscator Owner': ['Nguyễn Xuân Trịnh'],
+    'Obfuscator Owner': ['Nguy\u1ec5n Xu\u00e2n Tr\u1ecbnh'],
     'VM': 'S_VM',
     'Theme': 'Dragon Ball',
     'Contact': 'https://t.me/CalceIsMe',
     'Obfuscator Code Writing Process': 'https://www.youtube.com/watch?v=8yXEvIRFCwc&list=PLS0WF70AJy04pZ-OQwlsjuXiJL_3B9Oc4&index=4'
 }""",
+        )
+        .encode()
     )
-    .encode()
+print(
+    Colorate.Diagonal(
+        Colors.DynamicMIX((Col.red, cyyy)), f'>> Saved in {output_path}'
+    )
 )
 print(
     Colorate.Diagonal(
