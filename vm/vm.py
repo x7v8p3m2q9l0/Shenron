@@ -15,6 +15,9 @@ import sys
 import tokenize
 import types
 
+import utils.native_runtime as native_runtime
+import utils.native_shim as native_shim
+
 
 # ---- helpers --------------------------------------------------------------
 def remove_comments(source: str) -> str:
@@ -362,6 +365,11 @@ def main(
     random_seed: int | None = None,
     random_opcodes_count: int = 2,
     debug=False,
+    native=True,
+    page_size=256,
+    cache_pages=4,
+    library_data=None,
+    key_material=None,
 ):
     """Build a standalone source file which executes ``func``'s code in the VM.
 
@@ -369,6 +377,11 @@ def main(
     compatibility.  The generic runtime does not need dummy opcode handlers;
     avoiding them also avoids executing unrelated, potentially unsafe opcode
     snippets during generation.
+
+    When ``page_size`` is positive the ISA bundle is split into two-layer
+    encrypted pages that the runtime decrypts lazily.  ``native``/``library_data``
+    control the compiled shim; when no library is available the runtime falls
+    back to its pure-Python implementation.
     """
     code = func.__code__ if hasattr(func, "__code__") else func
     if not isinstance(code, types.CodeType):
@@ -382,11 +395,46 @@ def main(
     isa_name = var_con_cak()
     bundle_name = var_con_cak()
     code_refs_name = var_con_cak()
+    atexit_name = var_con_cak()
     mapping, bundle = _make_isa(code, random_seed)
     aliases = _make_isa_aliases(random_seed)
     mapping = [(opcode, aliases[name]) for opcode, name in mapping]
     code_bytes = marshal.dumps(_strip_python_bytecode(code))
-    return _runtime_source(aliases) + f"""
+    runtime = native_shim.runtime_source() + "\n\n" + _runtime_source(aliases)
+
+    if page_size and page_size > 0:
+        if library_data is None and native:
+            library_data = native_shim.compile_native_library()
+        if key_material is None:
+            rng = (
+                random.Random(random_seed)
+                if random_seed is not None
+                else random.Random()
+            )
+            key1, key2, nonce = native_shim.generate_key_material(rng)
+            key_material = native_shim.pack_key_material(key1, key2, nonce, rng)
+        else:
+            key1, key2, nonce = native_runtime.unpack_key_material(key_material)
+        shim = native_runtime.Shim(library_data)
+        encrypted = native_shim.encrypt_bundle(
+            bundle, shim.crypt, key1, key2, nonce, page_size
+        )
+        return runtime + f"""
+
+import marshal as {marshal_name}
+{code_name} = {marshal_name}.loads({code_bytes!r})
+{isa_name} = ISA({mapping!r})
+{bundle_name} = {serialize_const(encrypted)}
+_shim = Shim({library_data!r})
+_k1, _k2, _nonce = unpack_key_material({key_material!r})
+{code_refs_name} = make_code_refs({code_name}, {bundle_name}, crypt=_shim.crypt, key1=_k1, key2=_k2, nonce=_nonce, cache_pages={int(cache_pages)})
+{vm_name} = VM(debug={bool(debug)!r}, isa={isa_name}, code_refs={code_refs_name})
+import atexit as {atexit_name}
+{atexit_name}.register({vm_name}.close)
+{vm_name}.run({code_refs_name}[()], globals())
+"""
+
+    return runtime + f"""
 
 import marshal as {marshal_name}
 {code_name} = {marshal_name}.loads({code_bytes!r})
@@ -394,6 +442,8 @@ import marshal as {marshal_name}
 {bundle_name} = {serialize_const(bundle)}
 {code_refs_name} = make_code_refs({code_name}, {bundle_name})
 {vm_name} = VM(debug={bool(debug)!r}, isa={isa_name}, code_refs={code_refs_name})
+import atexit as {atexit_name}
+{atexit_name}.register({vm_name}.close)
 {vm_name}.run({code_refs_name}[()], globals())
 """
 
